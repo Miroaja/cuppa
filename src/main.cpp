@@ -10,11 +10,12 @@
 #include <locale>
 #include <ncurses.h>
 #include <omp.h>
+#include <poll.h>
+#include <unistd.h>
 #include <optional>
 #include <random>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -27,6 +28,10 @@ constexpr int cup_rows = 19;
 constexpr int cup_rim_rows = 2;
 constexpr int default_particle_count = 1024 * 5;
 constexpr float pi = 3.1415f;
+// The flow field is sampled onto a grid this many times finer than the field.
+constexpr int flow_res = 3;
+constexpr int flow_w = field_width * flow_res + 1;
+constexpr int flow_h = field_height * flow_res + 1;
 
 constexpr std::wstring_view cup =
     L"     _.---------------._          "
@@ -57,6 +62,7 @@ using field_gradient = std::array<std::pair<float, float>, field_width * field_h
 struct options {
   int particle_count = default_particle_count;
   bool heat_equation = false;
+  bool flow_field = false;
 };
 
 struct steam {
@@ -69,6 +75,14 @@ struct steam {
   std::uint64_t reset_count = 0;
 };
 
+// One plane wave of the stream function that defines the flow field.
+struct flow_wave {
+  float kx, ky;
+  float omega;
+  float phase;
+  float amplitude;
+};
+
 struct steam_data {
   field thermal = {};
   field d_thermal = {};
@@ -76,6 +90,9 @@ struct steam_data {
   float t = 0;
   int particle_count = default_particle_count;
   bool heat_equation = false;
+  bool flow_field = false;
+  std::vector<flow_wave> waves;
+  std::vector<std::pair<float, float>> flow;
   std::vector<float> start_xs;
 };
 
@@ -99,6 +116,77 @@ wchar_t steam_char(float heat) {
       std::tanh(std::pow(std::max(heat, 0.0f), 1.0f / 4.0f) * 5.0f);
   return ramp[std::clamp<int>(level * static_cast<float>(ramp.size()) + 0.1f, 0,
                               static_cast<int>(ramp.size()) - 1)];
+}
+
+// Octaves of plane waves, from large swirls down to micro eddies. Small eddies
+// carry less energy (velocity ~ wavelength^(1/2)) but turn over faster.
+std::vector<flow_wave> make_waves() {
+  constexpr int octaves = 5;
+  constexpr int waves_per_octave = 3;
+  constexpr float largest_wavelength = 40.0f;
+  std::mt19937 gen{std::random_device{}()};
+  std::uniform_real_distribution<float> jitter(0.8f, 1.25f);
+  std::uniform_real_distribution<float> angle(0.0f, 2.0f * pi);
+  std::uniform_real_distribution<float> speed(0.3f, 1.0f);
+  std::uniform_real_distribution<float> phase(0.0f, 2.0f * pi);
+  std::bernoulli_distribution flip(0.5);
+
+  std::vector<flow_wave> waves;
+  for (int o = 0; o < octaves; ++o) {
+    const float octave_wavelength =
+        largest_wavelength / static_cast<float>(1 << o);
+    const float velocity = std::sqrt(octave_wavelength / largest_wavelength);
+    for (int i = 0; i < waves_per_octave; ++i) {
+      const float k = 2.0f * pi / (octave_wavelength * jitter(gen));
+      const float a = angle(gen);
+      const float omega = speed(gen) * std::pow(k, 2.0f / 3.0f);
+      waves.push_back({.kx = k * std::cos(a),
+                       .ky = k * std::sin(a),
+                       .omega = flip(gen) ? omega : -omega,
+                       .phase = phase(gen),
+                       .amplitude = velocity / k});
+    }
+  }
+  return waves;
+}
+
+// Velocity of the divergence-free field (d psi/dy, -d psi/dx), where
+// psi = sum of amplitude * sin(k . p + omega * t + phase).
+std::pair<float, float> eval_flow(const steam_data &d, float x, float y) {
+  float vx = 0.0f, vy = 0.0f;
+  for (const auto &w : d.waves) {
+    const float c =
+        w.amplitude * std::cos(w.kx * x + w.ky * y + w.omega * d.t + w.phase);
+    vx += c * w.ky;
+    vy -= c * w.kx;
+  }
+  return {vx, vy};
+}
+
+// Evaluates the field once per frame, so particles only need a lookup.
+void update_flow_grid(steam_data &d) {
+  d.flow.resize(flow_w * flow_h);
+#pragma omp parallel for
+  for (int i = 0; i < flow_w * flow_h; ++i) {
+    const float x = static_cast<float>(i % flow_w) / flow_res;
+    const float y = static_cast<float>(i / flow_w) / flow_res;
+    d.flow[i] = eval_flow(d, x, y);
+  }
+}
+
+std::pair<float, float> flow_at(const steam_data &d, float x, float y) {
+  const float fx = std::clamp(x * flow_res, 0.0f, flow_w - 1.001f);
+  const float fy = std::clamp(y * flow_res, 0.0f, flow_h - 1.001f);
+  const int ix = static_cast<int>(fx), iy = static_cast<int>(fy);
+  const float tx = fx - static_cast<float>(ix);
+  const float ty = fy - static_cast<float>(iy);
+  const auto &a = d.flow[ix + flow_w * iy];
+  const auto &b = d.flow[ix + 1 + flow_w * iy];
+  const auto &c = d.flow[ix + flow_w * (iy + 1)];
+  const auto &e = d.flow[ix + 1 + flow_w * (iy + 1)];
+  const auto lerp = [](float p, float q, float t) { return p + (q - p) * t; };
+  return {lerp(lerp(a.first, b.first, tx), lerp(c.first, e.first, tx), ty),
+          lerp(lerp(a.second, b.second, tx), lerp(c.second, e.second, tx), ty)};
 }
 
 void place_at_start(steam &s, const steam_data &d) {
@@ -131,8 +219,14 @@ void reset_particle(steam &s, steam_data &d) {
 
   const auto count = static_cast<float>(d.particle_count);
   float &layer = d.thermal[cell(s.x, s.y)];
-  s.heat = layer / count;
-  layer = 12.0f * (1.0f - 1.0f / count);
+  float taken = 0.0f;
+  const float refill = 12.0f * (1.0f - 1.0f / count);
+#pragma omp atomic capture
+  {
+    taken = layer;
+    layer = refill;
+  }
+  s.heat = taken / count;
   s.x += std::cos(100000.12323f * d.t);
   s.y += std::cos(5103000.126498f * d.t);
   s.dy += std::cos(5103000.126498f * d.t) * 2.0f;
@@ -141,8 +235,10 @@ void reset_particle(steam &s, steam_data &d) {
 void update_particle(steam &s, steam_data &d, float dt) {
   const auto [gx, gy] = d.g_thermal[cell(s.x, s.y)];
   float &here = d.thermal[cell(s.x, s.y)];
-  here *= 0.5f;
-  s.heat += here;
+  float left = 0.0f;
+#pragma omp atomic capture
+  left = here *= 0.5f;
+  s.heat += left;
 
   s.dx += -s.dx * 0.1f * dt;
   s.dy += -s.dy * 0.1f * dt;
@@ -151,10 +247,20 @@ void update_particle(steam &s, steam_data &d, float dt) {
   s.dy += -gy * 7.0f * dt;
 
   s.dy += (-s.heat * 0.7f + 0.1f) * dt;
-  s.dx += std::cos(s.heat * 100000.0f) * s.heat * 1.1f * dt;
-  s.dx += 0.5f * dt * std::cos(s.heat * 500000.0f) * s.heat;
-  s.dx += dt * std::cos(d.t / 2.0f) * 16.0f *
-          std::sin(s.y / field_height * pi * 2.0f * 3.0f);
+  if (d.flow_field) {
+    // Steer toward the flow velocity so the wind cannot build up speed.
+    constexpr float flow_speed = 1.5f;
+    constexpr float flow_relax = 2.0f;
+    const auto [fx, fy] = flow_at(d, s.x, s.y);
+    const float strength = std::clamp(0.25f + s.heat, 0.0f, 1.0f);
+    s.dx += (fx * flow_speed * strength - s.dx) * flow_relax * dt;
+    s.dy += fy * flow_speed * strength * flow_relax * dt;
+  } else {
+    s.dx += std::cos(s.heat * 100000.0f) * s.heat * 1.1f * dt;
+    s.dx += 0.5f * dt * std::cos(s.heat * 500000.0f) * s.heat;
+    s.dx += dt * std::cos(d.t / 2.0f) * 16.0f *
+            std::sin(s.y / field_height * pi * 2.0f * 3.0f);
+  }
 
   s.y += s.dy * dt;
   s.x += s.dx * dt;
@@ -173,11 +279,16 @@ void update_particle(steam &s, steam_data &d, float dt) {
     return;
   }
   s.heat *= 0.5f;
-  d.thermal[cell(s.x, s.y)] += s.heat;
+  float &target = d.thermal[cell(s.x, s.y)];
+#pragma omp atomic
+  target += s.heat;
 }
 
 void update_data(steam_data &d, float dt) {
   d.t += dt;
+  if (d.flow_field) {
+    update_flow_grid(d);
+  }
   if (!d.heat_equation) {
     return;
   }
@@ -250,16 +361,18 @@ std::atomic_bool is_done = false;
 
 void request_stop(int) { is_done = true; }
 
-void watch_stdin() {
-  std::string line;
-  while (std::getline(std::cin, line)) {
-  }
-  is_done = true;
+constexpr int key_ctrl_d = 4;
+
+// True when stdin was closed: it is readable, yet getch found nothing.
+bool stdin_closed() {
+  pollfd fd{.fd = STDIN_FILENO, .events = POLLIN, .revents = 0};
+  return poll(&fd, 1, 0) > 0 && (fd.revents & (POLLIN | POLLHUP | POLLERR));
 }
 
 void print_usage(std::ostream &out) {
-  out << "usage: cuppa [-t] [particle_count]\n"
+  out << "usage: cuppa [-t] [-f] [particle_count]\n"
          "  -t              enable the heat equation (slower, more fluid)\n"
+         "  -f              move steam along a smooth flow field\n"
          "  particle_count  number of steam particles, default "
       << default_particle_count << "\n";
 }
@@ -270,6 +383,10 @@ std::optional<options> parse_args(int argc, const char *const *argv) {
     const std::string arg = argv[i];
     if (arg == "-t") {
       opts.heat_equation = true;
+      continue;
+    }
+    if (arg == "-f") {
+      opts.flow_field = true;
       continue;
     }
     try {
@@ -301,10 +418,12 @@ int main(int argc, const char **argv) {
   omp_set_num_threads(std::max(1, omp_get_max_threads() / 4));
   std::signal(SIGINT, request_stop);
   std::signal(SIGTERM, request_stop);
-  std::thread(watch_stdin).detach();
 
   setlocale(LC_ALL, "");
   initscr();
+  cbreak();
+  noecho();
+  keypad(stdscr, TRUE);
   curs_set(0);
   timeout(0);
 
@@ -319,6 +438,10 @@ int main(int argc, const char **argv) {
              steam_data d;
              d.particle_count = opts->particle_count;
              d.heat_equation = opts->heat_equation;
+             d.flow_field = opts->flow_field;
+             if (d.flow_field) {
+               d.waves = make_waves();
+             }
              return d;
            },
        .reset_particle = reset_particle});
@@ -328,16 +451,19 @@ int main(int argc, const char **argv) {
   float dt = 1.0f;
 
   while (!is_done) {
-    if (getch() == KEY_RESIZE) {
+    const int key = getch();
+    if (key == KEY_RESIZE) {
       erase();
+    } else if (key == 'q' || key == 'Q' || key == key_ctrl_d) {
+      break;
+    } else if (key == ERR && stdin_closed()) {
+      break;
     }
 
     const auto start = clock::now();
 
     system.update(dt);
-    auto &particles = system.particles();
-    std::sort(particles.begin(), particles.end(),
-              [](const steam &a, const steam &b) { return a.heat < b.heat; });
+    const auto &particles = system.particles();
 
     buf.clear();
     draw_cup(buf, 0, cup_rim_rows, nullptr);

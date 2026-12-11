@@ -37,7 +37,11 @@ template <particle P, typename Data> struct particle_system {
   void update(float dt) {
     _cb.update_data(data, dt);
 
-    for (auto &p : _particles) {
+    // Callbacks run concurrently: they must synchronize any shared writes.
+    const auto count = static_cast<std::ptrdiff_t>(_particles.size());
+#pragma omp parallel for schedule(static)
+    for (std::ptrdiff_t i = 0; i < count; ++i) {
+      auto &p = _particles[static_cast<std::size_t>(i)];
       if (p.life-- <= 0) {
         _cb.reset_particle(p, data);
       }
