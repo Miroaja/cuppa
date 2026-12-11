@@ -1,42 +1,35 @@
 #pragma once
+#include <algorithm>
 #include <array>
-#include <cassert>
-#include <codecvt>
-#include <cstdint>
-#include <cstring>
-#include <cuchar>
-#include <functional>
-#include <iostream>
-#include <limits.h>
-#include <locale>
 #include <ncurses.h>
-#include <ostream>
 #include <string>
-#include <string_view>
 
 template <int W, int H> struct fb {
-  inline fb() : _buffer() {}
-  inline void print() noexcept {
-    int x, y;
-    getmaxyx(stdscr, y, x);
-    x = (x - W) / 2 + 2;
-    y = (y - H) / 2;
+  static_assert(W > 0 && H > 0, "frame buffer must not be empty");
+
+  fb() { clear(); }
+
+  void print() const {
+    int term_w = 0, term_h = 0;
+    getmaxyx(stdscr, term_h, term_w);
+    const int origin_x = std::max((term_w - W) / 2 + 2, 0);
+    const int origin_y = (term_h - H) / 2;
 
     for (int row = 0; row < H; ++row) {
-      std::wstring wstr(_buffer.begin() + row * W,
-                        _buffer.begin() + (row + 1) * W);
-      mvaddwstr(std::max(y + row, 0), std::max(x, 0), wstr.c_str());
+      const auto first = _buffer.begin() + row * W;
+      const std::wstring line(first, first + W);
+      mvaddwstr(std::max(origin_y + row, 0), origin_x, line.c_str());
     }
   }
 
-  inline void set(int x, int y, wchar_t c) {
+  void set(int x, int y, wchar_t c) {
     if (x < 0 || x >= W || y < 0 || y >= H) {
       return;
     }
     _buffer[x + W * y] = c;
   }
 
-  inline void clear(wchar_t c = U' ') { _buffer.fill(c); }
+  void clear(wchar_t c = L' ') { _buffer.fill(c); }
 
 private:
   std::array<wchar_t, W * H> _buffer;

@@ -1,15 +1,11 @@
 #pragma once
 #include <chrono>
-#include <ncurses.h>
 #include <thread>
 
-template <typename Rep, typename Period>
-void syncTo(std::chrono::duration<Rep, Period> to,
-            std::chrono::duration<Rep, Period> period) {
-  using namespace std::chrono_literals;
-  auto sleep = std::max(to - period, 0ms);
-  if (sleep < 0ms) {
-    return;
+// Sleeps for whatever part of the frame budget is left after `elapsed`.
+inline void sleep_remaining(std::chrono::milliseconds budget,
+                            std::chrono::milliseconds elapsed) {
+  if (elapsed < budget) {
+    std::this_thread::sleep_for(budget - elapsed);
   }
-  std::this_thread::sleep_for(sleep);
 }

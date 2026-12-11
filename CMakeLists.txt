@@ -1,11 +1,19 @@
-cmake_minimum_required(VERSION 3.5)
-project(terminal_particles)
+cmake_minimum_required(VERSION 3.12)
+project(cuppa LANGUAGES CXX)
+
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+
+set(CURSES_NEED_WIDE TRUE)
 find_package(Curses REQUIRED)
+find_package(OpenMP REQUIRED COMPONENTS CXX)
 
-file(GLOB_RECURSE sources src/*.cpp)
+add_executable(cuppa src/main.cpp)
+target_compile_features(cuppa PRIVATE cxx_std_20)
+set_target_properties(cuppa PROPERTIES CXX_EXTENSIONS OFF)
+target_compile_options(cuppa PRIVATE -Wall -Wextra -Wpedantic -Werror)
+target_include_directories(cuppa PRIVATE src ${CURSES_INCLUDE_DIRS})
+target_link_libraries(cuppa PRIVATE ${CURSES_LIBRARIES} OpenMP::OpenMP_CXX)
 
-add_executable(cuppa ${sources})
-target_link_libraries(cuppa ${CURSES_LIBRARIES} omp)
-target_compile_options(cuppa PUBLIC -std=c++20 -Wall -Werror -O3 -fopenmp)
-target_include_directories(cuppa PUBLIC src/)
 install(TARGETS cuppa)

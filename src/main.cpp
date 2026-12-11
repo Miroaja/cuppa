@@ -5,86 +5,144 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
-#include <cstdlib>
-#include <ctime>
+#include <csignal>
+#include <iostream>
+#include <locale>
 #include <ncurses.h>
 #include <omp.h>
+#include <optional>
 #include <random>
-#include <stdexcept>
-#include <tuple>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <utility>
 #include <vector>
 
-const wchar_t *cuppajoe = LR"(     _.---------------._          )"
-                          LR"( ,-''XXXXXXXXXXXXXXXXXXX''-.      )"
-                          LR"(|;XXXXXXXXXXXXXXXXXXXXXXXXX;|     )"
-                          LR"(|;--.XXXXXXXXXXXXXXXXXXX.--;|     )"
-                          LR"(|;   `-----------------`_.-----   )"
-                          LR"(|;                   -''__     \  )"
-                          LR"(|;                        \     \ )"
-                          LR"(|;                         \     |)"
-                          LR"(|;                         ;|    |)"
-                          LR"(|;                         ;|    |)"
-                          LR"(|;                         ;|    |)"
-                          LR"(|;                         ;|    |)"
-                          LR"(|;                         ;|    ⌡)"
-                          LR"(|;                         /    / )"
-                          LR"(|;                    <   /  __/  )"
-                          LR"(|;                     \_/--^     )"
-                          LR"(|;                         ;|     )"
-                          LR"( `||.                   .||`      )"
-                          LR"(     `;;;;;;;;;;;;;;;;;`          )";
+namespace {
 
-struct Steam {
-  float x, y;
-  float dx, dy;
-  float iy;
-  int life;
-  float heat;
-  int id;
-  uint64_t reset_count;
+constexpr int field_width = 34;
+constexpr int field_height = 60;
+constexpr int cup_top = field_height / 2;
+constexpr int cup_rows = 19;
+constexpr int cup_rim_rows = 2;
+constexpr int default_particle_count = 1024 * 5;
+constexpr float pi = 3.1415f;
+
+constexpr std::wstring_view cup =
+    L"     _.---------------._          "
+    L" ,-''XXXXXXXXXXXXXXXXXXX''-.      "
+    L"|;XXXXXXXXXXXXXXXXXXXXXXXXX;|     "
+    L"|;--.XXXXXXXXXXXXXXXXXXX.--;|     "
+    L"|;   `-----------------`_.-----   "
+    L"|;                   -''__     \\  "
+    L"|;                        \\     \\ "
+    L"|;                         \\     |"
+    L"|;                         ;|    |"
+    L"|;                         ;|    |"
+    L"|;                         ;|    |"
+    L"|;                         ;|    |"
+    L"|;                         ;|    ⌡"
+    L"|;                         /    / "
+    L"|;                    <   /  __/  "
+    L"|;                     \\_/--^     "
+    L"|;                         ;|     "
+    L" `||.                   .||`      "
+    L"     `;;;;;;;;;;;;;;;;;`          ";
+static_assert(cup.size() == field_width * cup_rows,
+              "cup art must be field_width x cup_rows");
+
+using field = std::array<float, field_width * field_height>;
+using field_gradient = std::array<std::pair<float, float>, field_width * field_height>;
+
+struct options {
+  int particle_count = default_particle_count;
+  bool heat_equation = false;
 };
 
-constexpr int WIDTH = 34;
-constexpr int HEIGHT = 60;
-
-static int partCount;
-static bool enableHeatEq = false;
-static std::vector<float> initial_xs = {};
-
-struct SteamData {
-  std::array<float, WIDTH * HEIGHT> thermalLayer;
-  std::array<float, WIDTH * HEIGHT> dThermalLayer;
-  std::array<std::pair<float, float>, WIDTH * HEIGHT> gThermalLayer;
-  float t;
+struct steam {
+  float x = 0, y = 0;
+  float dx = 0, dy = 0;
+  float start_y = 0;
+  int life = 0;
+  float heat = 0;
+  int id = 0;
+  std::uint64_t reset_count = 0;
 };
 
-void reset(Steam &s);
-ps<Steam, SteamData> *stm = nullptr;
+struct steam_data {
+  field thermal = {};
+  field d_thermal = {};
+  field_gradient g_thermal = {};
+  float t = 0;
+  int particle_count = default_particle_count;
+  bool heat_equation = false;
+  std::vector<float> start_xs;
+};
 
-Steam initialize() {
-  static int id = 0;
-  Steam s;
-  s.id = id++;
+using steam_system = particle_system<steam, steam_data>;
 
-  static std::random_device rd{};
-  static std::mt19937 gen(rd());
-  static std::normal_distribution<float> d(0, 2.5);
-  s.x = d(gen) * 1.5f + WIDTH / 2.0f - 2.5f;
-  s.y = 31.5 + d(gen) / 2;
-  initial_xs.push_back(s.x);
-  s.iy = s.y;
-  s.reset_count = 0;
+int cell(float x, float y) {
+  return std::clamp<int>(x, 0, field_width - 1) +
+         field_width * std::clamp<int>(y, 0, field_height - 1);
+}
 
-  reset(s);
+bool on_border(int x, int y) {
+  return x == 0 || x == field_width - 1 || y == 0 || y == field_height - 1;
+}
+
+wchar_t steam_char(float heat) {
+  constexpr std::array<wchar_t, 14> ramp = {
+      L' ', L'\'', L',', L'.', L':', L'⡈', L'⡪',
+      L'⣒', L'⣕',  L'⣫', L'⣿', L'░', L'▒', L'▓',
+  };
+  const float level =
+      std::tanh(std::pow(std::max(heat, 0.0f), 1.0f / 4.0f) * 5.0f);
+  return ramp[std::clamp<int>(level * static_cast<float>(ramp.size()) + 0.1f, 0,
+                              static_cast<int>(ramp.size()) - 1)];
+}
+
+void place_at_start(steam &s, const steam_data &d) {
+  s.x = d.start_xs[(s.id + s.reset_count) % d.start_xs.size()];
+  s.y = s.start_y;
+  s.dx = 0;
+  s.dy = -10;
+  s.life = 300;
+}
+
+steam init_particle(steam_data &d) {
+  static std::mt19937 gen{std::random_device{}()};
+  static std::normal_distribution<float> normal(0, 2.5f);
+
+  steam s;
+  s.id = static_cast<int>(d.start_xs.size());
+  s.x = normal(gen) * 1.5f + field_width / 2.0f - 2.5f;
+  s.y = 31.5f + normal(gen) / 2;
+  s.start_y = s.y;
+  d.start_xs.push_back(s.x);
+
+  s.reset_count = 1;
+  place_at_start(s, d);
   return s;
 }
 
-void update(Steam &s, SteamData &d, float dt) {
-  float gx = 0.0f, gy = 0.0f;
-  auto &p = d.thermalLayer[std::clamp<int>(s.x, 0, WIDTH - 1) +
-                           WIDTH * std::clamp<int>(s.y, 0, HEIGHT - 1)];
-  std::tie(gx, gy) = d.gThermalLayer[s.x + WIDTH * s.y];
-  s.heat += p *= 0.5f;
+void reset_particle(steam &s, steam_data &d) {
+  ++s.reset_count;
+  place_at_start(s, d);
+
+  const auto count = static_cast<float>(d.particle_count);
+  float &layer = d.thermal[cell(s.x, s.y)];
+  s.heat = layer / count;
+  layer = 12.0f * (1.0f - 1.0f / count);
+  s.x += std::cos(100000.12323f * d.t);
+  s.y += std::cos(5103000.126498f * d.t);
+  s.dy += std::cos(5103000.126498f * d.t) * 2.0f;
+}
+
+void update_particle(steam &s, steam_data &d, float dt) {
+  const auto [gx, gy] = d.g_thermal[cell(s.x, s.y)];
+  float &here = d.thermal[cell(s.x, s.y)];
+  here *= 0.5f;
+  s.heat += here;
 
   s.dx += -s.dx * 0.1f * dt;
   s.dy += -s.dy * 0.1f * dt;
@@ -93,252 +151,222 @@ void update(Steam &s, SteamData &d, float dt) {
   s.dy += -gy * 7.0f * dt;
 
   s.dy += (-s.heat * 0.7f + 0.1f) * dt;
-  s.dx += cosf(s.heat * 100000.0f) * s.heat * 1.1f * dt;
-  s.dx += 0.5f * dt * cosf(s.heat * 500000.0f) * s.heat;
-  s.dx += dt * cosf(d.t / 2.0f) * 16.0f *
-          sinf(s.y / HEIGHT * 3.1415f * 2.0f * 3.0f);
+  s.dx += std::cos(s.heat * 100000.0f) * s.heat * 1.1f * dt;
+  s.dx += 0.5f * dt * std::cos(s.heat * 500000.0f) * s.heat;
+  s.dx += dt * std::cos(d.t / 2.0f) * 16.0f *
+          std::sin(s.y / field_height * pi * 2.0f * 3.0f);
 
   s.y += s.dy * dt;
   s.x += s.dx * dt;
 
   s.heat -= 2 * dt;
 
-  if (s.x < 0 || s.x >= WIDTH || s.y < 0 || s.y >= (int)(HEIGHT / 2) + 6) {
+  if (s.x < 0 || s.x >= field_width || s.y < 0 || s.y >= cup_top + 6) {
     s.life = 0;
   }
   if (s.dy >= 2.0f) {
     s.life = 0;
   }
 
-  if (s.x <= 1 || s.x >= WIDTH - 2 || s.y <= 1 || s.y >= HEIGHT - 2) {
+  if (s.x <= 1 || s.x >= field_width - 2 || s.y <= 1 ||
+      s.y >= field_height - 2) {
     return;
   }
-  auto &p2 = d.thermalLayer[std::clamp<int>(s.x, 0, WIDTH - 1) +
-                            WIDTH * std::clamp<int>(s.y, 0, HEIGHT - 1)];
-  p2 += s.heat *= 0.5f;
+  s.heat *= 0.5f;
+  d.thermal[cell(s.x, s.y)] += s.heat;
 }
 
-void updateData(SteamData &d, float dt) {
+void update_data(steam_data &d, float dt) {
   d.t += dt;
-  if (!enableHeatEq) {
+  if (!d.heat_equation) {
     return;
   }
-#pragma omp parallel for
-  for (int i = 0; i < WIDTH * HEIGHT; i++) {
-    auto x = i % WIDTH, y = i / WIDTH;
 
-    if (x == 0 || x == WIDTH - 1 || y == 0 || y == HEIGHT - 1) {
-      d.thermalLayer[x + WIDTH * y] = 0;
-      d.dThermalLayer[x + WIDTH * y] = 0;
+  constexpr int cells = field_width * field_height;
+
+#pragma omp parallel for
+  for (int i = 0; i < cells; i++) {
+    if (on_border(i % field_width, i / field_width)) {
+      d.thermal[i] = 0;
+      d.d_thermal[i] = 0;
       continue;
     }
-    d.thermalLayer[x + WIDTH * y] += d.dThermalLayer[x + WIDTH * y] * dt;
+    d.thermal[i] += d.d_thermal[i] * dt;
   }
 
 #pragma omp parallel for
-  for (int i = 0; i < WIDTH * HEIGHT; i++) {
-    auto x = i % WIDTH, y = i / WIDTH;
-    if (x == 0 || x == WIDTH - 1 || y == 0 || y == HEIGHT - 1) {
+  for (int i = 0; i < cells; i++) {
+    const int x = i % field_width, y = i / field_width;
+    if (on_border(x, y)) {
       continue;
     }
 
-    int left = x - 1;   // Left neighbor
-    int right = x + 1;  // Right neighbor
-    int top = y - 1;    // Top neighbor
-    int bottom = y + 1; // Bottom neighbor
-
-    float currentTemp = d.thermalLayer[x + WIDTH * y];
-    auto gx = (d.thermalLayer[right + WIDTH * y] - 2 * currentTemp +
-               d.thermalLayer[left + WIDTH * y]) /
-              2.0f;
-
-    auto gy = (d.thermalLayer[x + WIDTH * bottom] - 2 * currentTemp +
-               d.thermalLayer[x + WIDTH * top]) /
-              2.0f;
-
-    d.gThermalLayer[x + WIDTH * y] = {gx, gy};
+    const float center = d.thermal[i];
+    const float gx =
+        (d.thermal[i + 1] - 2 * center + d.thermal[i - 1]) / 2.0f;
+    const float gy = (d.thermal[i + field_width] - 2 * center +
+                      d.thermal[i - field_width]) /
+                     2.0f;
+    d.g_thermal[i] = {gx, gy};
   }
 
 #pragma omp parallel for
-  for (int i = 0; i < WIDTH * HEIGHT; i++) {
-    auto [gx, gy] = d.gThermalLayer[i];
-
-    float delta = gx + gy;
-    d.dThermalLayer[i] = (3.5f * delta);
-    d.thermalLayer[i] *= 0.99f;
+  for (int i = 0; i < cells; i++) {
+    const auto [gx, gy] = d.g_thermal[i];
+    d.d_thermal[i] = 3.5f * (gx + gy);
+    d.thermal[i] *= 0.99f;
   }
 }
 
-wchar_t getChar(const Steam &s) {
-  constexpr std::array<wchar_t, 14> nnn = {
-      U' ', U'\'', U',', U'.', U':', U'⡈', U'⡪',
-      U'⣒', U'⣕',  U'⣫', U'⣿', U'░', U'▒', U'▓',
-  };
-  return nnn[std::clamp<int>(
-      std::tanh(std::pow<float>(s.heat, 1.0f / 4.0f) * 5.0f) * 14.0f + 0.1, 0,
-      nnn.size() - 1)];
-}
-
-void reset(Steam &s) {
-  s.reset_count++;
-  s.x = initial_xs[(s.id + s.reset_count) % initial_xs.size()];
-  s.y = s.iy;
-  s.dx = 0;
-  s.dy = -10;
-  s.life = 300;
-
-  if (stm) {
-    auto &p =
-        stm->data.thermalLayer[std::clamp<int>(s.x, 0, WIDTH - 1) +
-                               WIDTH * std::clamp<int>(s.y, 0, HEIGHT - 1)];
-    s.heat = p / (float)partCount;
-    p = 12.0f * (1.0f - 1.0f / partCount);
-    s.x += cosf(100000.12323f * stm->data.t);
-    s.y += cosf(5103000.126498f * stm->data.t);
-    s.dy += cosf(5103000.126498f * stm->data.t) * 2.0f;
-  }
-}
-
-static std::atomic_bool isDone = false;
-void stdinWatcher() {
-  [[maybe_unused]] std::string dummy;
-  while (std::getline(std::cin, dummy)) {
-  }
-  isDone = true;
-}
-
-using namespace std::chrono_literals;
-int main(int argc, const char **argv) {
-  partCount = 1024 * 5;
-  if (argc >= 2) {
-    std::string arg = argv[1];
-    if (arg == "-t" && argc != 3) {
-      enableHeatEq = true;
-    } else {
-
-      try {
-        std::size_t pos;
-        partCount = std::stoi(arg, &pos);
-        if (pos < arg.size()) {
-          std::cerr << "Trailing characters after number: " << arg << '\n';
-          exit(1);
-        }
-        if (partCount <= 0) {
-          throw std::invalid_argument("Negative or zero number");
-        }
-      } catch (std::invalid_argument const &ex) {
-        std::cerr << "Invalid number: " << arg << '\n';
-        exit(1);
-      } catch (std::out_of_range const &ex) {
-        std::cerr << "Number out of range: " << arg << '\n';
-        exit(1);
+// Draws cup rows [first, last). Coffee surface is hidden where steam is shown.
+void draw_cup(fb<field_width, field_height> &buf, int first, int last,
+              const field *steam_heat) {
+  for (int row = first; row < last; ++row) {
+    for (int x = 0; x < field_width; ++x) {
+      const wchar_t c = cup[x + field_width * row];
+      const int y = row + cup_top;
+      if (c != L'X') {
+        buf.set(x, y, c);
+      } else if (steam_heat == nullptr ||
+                 steam_char((*steam_heat)[x + field_width * y]) == L' ') {
+        buf.set(x, y, L'░');
       }
     }
-  } else if (argc == 3) {
-    std::string arg = argv[2];
-    if (arg == "-t") {
-      enableHeatEq = true;
+  }
+}
+
+void accumulate_heat(const std::vector<steam> &particles, field &heat) {
+  heat.fill(0.0f);
+  for (const auto &p : particles) {
+    const int x = static_cast<int>(p.x), y = static_cast<int>(p.y);
+    if (x < 0 || x >= field_width || y < 0 || y >= field_height) {
+      continue;
     }
-  } else if (argc >= 3) {
-    std::cerr << "Too many arguments!";
-    exit(1);
+    heat[x + field_width * y] += p.heat;
+  }
+}
+
+std::atomic_bool is_done = false;
+
+void request_stop(int) { is_done = true; }
+
+void watch_stdin() {
+  std::string line;
+  while (std::getline(std::cin, line)) {
+  }
+  is_done = true;
+}
+
+void print_usage(std::ostream &out) {
+  out << "usage: cuppa [-t] [particle_count]\n"
+         "  -t              enable the heat equation (slower, more fluid)\n"
+         "  particle_count  number of steam particles, default "
+      << default_particle_count << "\n";
+}
+
+std::optional<options> parse_args(int argc, const char *const *argv) {
+  options opts;
+  for (int i = 1; i < argc; ++i) {
+    const std::string arg = argv[i];
+    if (arg == "-t") {
+      opts.heat_equation = true;
+      continue;
+    }
+    try {
+      std::size_t pos = 0;
+      opts.particle_count = std::stoi(arg, &pos);
+      if (pos < arg.size() || opts.particle_count <= 0) {
+        throw std::invalid_argument(arg);
+      }
+    } catch (const std::logic_error &) {
+      std::cerr << "invalid argument: " << arg << '\n';
+      print_usage(std::cerr);
+      return std::nullopt;
+    }
+  }
+  return opts;
+}
+
+} // namespace
+
+int main(int argc, const char **argv) {
+  using namespace std::chrono_literals;
+  using clock = std::chrono::steady_clock;
+
+  const auto opts = parse_args(argc, argv);
+  if (!opts) {
+    return 1;
   }
 
-  // omp_set_dynamic(1);
   omp_set_num_threads(std::max(1, omp_get_max_threads() / 4));
-  std::thread readerThread(stdinWatcher);
+  std::signal(SIGINT, request_stop);
+  std::signal(SIGTERM, request_stop);
+  std::thread(watch_stdin).detach();
 
   setlocale(LC_ALL, "");
   initscr();
   curs_set(0);
   timeout(0);
-  start_color();
-  fb<34, 60> buf;
-  ps<Steam, SteamData> steam(
-      partCount, update, updateData, getChar, initialize,
-      []() {
-        return SteamData{.thermalLayer = {1.0f},
-                         .dThermalLayer = {0},
-                         .gThermalLayer = {std::pair{0.0f, 0.0f}}};
-      },
-      reset);
-  stm = &steam;
+
+  steam_system system(
+      static_cast<std::size_t>(opts->particle_count),
+      {.update_particle = update_particle,
+       .update_data = update_data,
+       .get_char = [](const steam &s) { return steam_char(s.heat); },
+       .init_particle = init_particle,
+       .init_data =
+           [&opts] {
+             steam_data d;
+             d.particle_count = opts->particle_count;
+             d.heat_equation = opts->heat_equation;
+             return d;
+           },
+       .reset_particle = reset_particle});
+
+  fb<field_width, field_height> buf;
+  field heat = {};
   float dt = 1.0f;
 
-  std::array<float, WIDTH * HEIGHT> tField = {};
-  while (!isDone) {
+  while (!is_done) {
     if (getch() == KEY_RESIZE) {
-      ::clear();
+      erase();
     }
 
-    auto start = std::chrono::high_resolution_clock::now();
+    const auto start = clock::now();
 
-    steam.update(dt);
-    std::sort(steam.particles().begin(), steam.particles().end(),
-              [](const Steam &a, const Steam &b) { return a.heat < b.heat; });
+    system.update(dt);
+    auto &particles = system.particles();
+    std::sort(particles.begin(), particles.end(),
+              [](const steam &a, const steam &b) { return a.heat < b.heat; });
 
-    buf.clear(U' ');
+    buf.clear();
+    draw_cup(buf, 0, cup_rim_rows, nullptr);
 
-    for (int x = WIDTH; x >= 0; x--) {
-      for (int y = 0; y < 2; y++) {
-        if (cuppajoe[x + WIDTH * y] == U'X') {
-          buf.set(x, y + HEIGHT / 2, U'░');
-          continue;
-        }
-        buf.set(x, y + HEIGHT / 2, cuppajoe[x + WIDTH * y]);
-      }
-    }
-    tField.fill(0.0f);
-    for (const auto &p : steam.particles()) {
-      int x = p.x;
-      int y = p.y;
-      if (x < 0 || x >= WIDTH || y < 0 || y >= HEIGHT) {
-        continue;
-      }
-      tField[x + WIDTH * y] += p.heat;
-    }
-    for (int x = 0; x < WIDTH; x++) {
-      for (int y = 0; y < HEIGHT; y++) {
-        auto c = getChar({.heat = tField[x + WIDTH * y] / (float)partCount});
-        if (c != U' ') {
+    accumulate_heat(particles, heat);
+    const auto count = static_cast<float>(opts->particle_count);
+    for (int y = 0; y < field_height; ++y) {
+      for (int x = 0; x < field_width; ++x) {
+        const wchar_t c = steam_char(heat[x + field_width * y] / count);
+        if (c != L' ') {
           buf.set(x, y, c);
         }
       }
     }
-    for (int x = WIDTH; x >= 0; x--) {
-      for (int y = 2; y < 19; y++) {
-        if (cuppajoe[x + WIDTH * y] == U'X') {
-          if (getChar(
-                  {.heat = tField[std::clamp<int>(x, 0, WIDTH) +
-                                  WIDTH * std::clamp<int>((y + HEIGHT / 2), 0,
-                                                          HEIGHT - 1)]}) ==
-              U' ') {
-            buf.set(x, y + HEIGHT / 2, U'░');
-          }
-          continue;
-        }
-        buf.set(x, y + HEIGHT / 2, cuppajoe[x + WIDTH * y]);
-      }
-    }
+    draw_cup(buf, cup_rim_rows, cup_rows, &heat);
 
     buf.print();
-    int x = getmaxx(stdscr) / 2 - 4;
-    int yMax = getmaxy(stdscr);
-    int y = (yMax - 60) / 2 + 43;
-
+    const int term_w = getmaxx(stdscr), term_h = getmaxy(stdscr);
+    const int label_y = (term_h - field_height) / 2 + 43;
     attron(A_ITALIC);
-    mvaddwstr(std::clamp(y, 0, yMax - 2), std::max(x, 0), L"Enjoy :)");
+    mvaddwstr(std::clamp(label_y, 0, term_h - 2), std::max(term_w / 2 - 4, 0),
+              L"Enjoy :)");
     attroff(A_ITALIC);
     refresh();
-    auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::high_resolution_clock::now() - start);
-    syncTo(16ms, elapsed);
-    dt = (std::chrono::duration_cast<std::chrono::duration<float>>(
-              std::chrono::high_resolution_clock::now() - start))
-             .count();
-    dt = std::min<float>(dt, 1.0f / 60.0f);
+
+    sleep_remaining(16ms, std::chrono::duration_cast<std::chrono::milliseconds>(
+                              clock::now() - start));
+    dt = std::min(std::chrono::duration<float>(clock::now() - start).count(),
+                  1.0f / 60.0f);
   }
   endwin();
-
-  readerThread.join();
 }
